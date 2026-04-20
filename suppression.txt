@@ -1,0 +1,2 @@
+# One E.164 phone number per line. Lines starting with # are ignored.
+# The agent appends numbers here when callers say "take me off the list".
