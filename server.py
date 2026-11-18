@@ -9,8 +9,8 @@ AI cold-calling agent — media stream handler + outbound webhooks.
                this server (/media-stream)
                 ┌─────┴─────┐
                 ▼           ▲
-         Universal-3     ElevenLabs TTS
-         Pro Streaming   (ulaw_8000)
+     AssemblyAI-STT-3.7   AssemblyAI-TTS-1
+     Realtime-Agent       (pcm_mulaw, 8 kHz)
                 │           ▲
                 │ transcript│ audio
                 ▼           │
@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlencode
 
-import httpx
+import assemblyai as aai
 import websockets
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -51,13 +51,18 @@ from compliance import add_to_suppression
 
 load_dotenv()
 
-app = FastAPI(title="AI cold-calling agent — AssemblyAI U3 Pro Streaming")
+app = FastAPI(title="AI cold-calling agent — AssemblyAI-STT-3.7-Realtime-Agent + AssemblyAI-TTS-1")
 
 ASSEMBLYAI_API_KEY = os.environ["ASSEMBLYAI_API_KEY"]
 openai = AsyncOpenAI(api_key=os.environ["OPENAI_API_KEY"])
-ELEVENLABS_API_KEY = os.environ["ELEVENLABS_API_KEY"]
-ELEVENLABS_VOICE_ID = os.environ.get(
-    "ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL"
+
+# Twilio plays 8 kHz mu-law, so ask AssemblyAI-TTS-1 for exactly that:
+# every chunk goes straight back into the call with no conversion.
+TTS_CONFIG = aai.TTSConfig(
+    voice_id="aai-kyla",  # the default English voice; see assemblyai.com/docs/tts/voices
+    language="english",
+    encoding="pcm_mulaw",
+    sample_rate=8000,
 )
 
 DISPOSITIONS_FILE = Path(__file__).parent / "dispositions.csv"
@@ -207,13 +212,16 @@ def build_tool_dispatch(state: CallState):
 
 # ── AssemblyAI endpoint ──────────────────────────────────────────────────────
 
+# Twilio streams 8 kHz mu-law and AssemblyAI-STT-3.7-Realtime-Agent accepts it
+# natively. Turn detection is left on its adaptive defaults, which hold the turn
+# open while a prospect reads out an email or phone number; setting
+# min_turn_silence / max_turn_silence would replace that behavior with fixed
+# timers. keyterms_prompt is ONE query param holding a JSON-encoded list.
 AAI_PARAMS = {
-    "speech_model": "u3-rt-pro",
+    "speech_model": "assemblyai-stt-3-7-realtime-agent",
     "encoding": "pcm_mulaw",
     "sample_rate": 8000,
-    "min_turn_silence": 200,
-    "max_turn_silence": 1200,
-    "format_turns": "true",
+    "keyterms_prompt": json.dumps(["Acme Co", "Voice AI", "demo"]),
 }
 AAI_WS_URL = f"wss://streaming.assemblyai.com/v3/ws?{urlencode(AAI_PARAMS)}"
 
@@ -256,17 +264,18 @@ async def media_stream(ws: WebSocket):
         }
     ]
     speaking_lock = asyncio.Lock()
+    opener_task: Optional[asyncio.Task] = None
 
-    async with websockets.connect(
+    # One TTS session per call: opened when the call starts, reused for every reply
+    async with aai.AsyncTTSSession(
+        TTS_CONFIG, api_key=ASSEMBLYAI_API_KEY
+    ) as tts, websockets.connect(
         AAI_WS_URL,
         additional_headers={"Authorization": ASSEMBLYAI_API_KEY},
     ) as aai_ws:
 
-        # Prime the first utterance (agent speaks first on outbound)
-        opener_task = asyncio.create_task(_send_opener(ws, speaking_lock, state, conversation))
-
         async def pump_twilio_to_aai():
-            nonlocal stream_sid
+            nonlocal stream_sid, opener_task
             try:
                 async for raw in ws.iter_text():
                     msg = json.loads(raw)
@@ -274,9 +283,11 @@ async def media_stream(ws: WebSocket):
 
                     if event == "start":
                         stream_sid = msg["start"]["streamSid"]
-                        state.stream_sid = stream_sid
                         print(f"[outbound] stream started phone={state.phone}")
-                        opener_task  # ensure reference is retained
+                        # Outbound: the agent speaks first, with AI disclosure
+                        opener_task = asyncio.create_task(
+                            _send_opener(ws, tts, aai_ws, speaking_lock, stream_sid, state, conversation)
+                        )
 
                     elif event == "media":
                         audio = base64.b64decode(msg["media"]["payload"])
@@ -309,12 +320,17 @@ async def media_stream(ws: WebSocket):
                         )
                         if reply and stream_sid:
                             print(f"[agent]    {reply}")
+                            # Tell AssemblyAI what the agent just said, so the
+                            # prospect's next turn is transcribed in context
+                            await send_agent_context(aai_ws, reply)
+                            if opener_task:
+                                await opener_task  # one reply at a time on the session
                             async with speaking_lock:
-                                await speak(ws, stream_sid, reply)
+                                await speak(ws, tts, stream_sid, reply)
 
                         if state.should_hangup:
                             print(f"[call] hanging up — disposition={state.final_disposition}")
-                            await asyncio.sleep(2)  # let final TTS flush
+                            await asyncio.sleep(2)  # let final audio play out
                             try:
                                 await ws.close()
                             except Exception:
@@ -326,30 +342,49 @@ async def media_stream(ws: WebSocket):
             except Exception as e:
                 print(f"[aai] error: {e}")
 
-        await asyncio.gather(pump_twilio_to_aai(), pump_aai_to_brain())
+        async def keep_tts_alive():
+            """The TTS session closes after 2 idle minutes; ping it while the prospect talks."""
+            while True:
+                await asyncio.sleep(60)
+                await tts.keep_alive()
+
+        keepalive = asyncio.create_task(keep_tts_alive())
+        try:
+            await asyncio.gather(pump_twilio_to_aai(), pump_aai_to_brain())
+        finally:
+            keepalive.cancel()
 
     _write_disposition(state)
 
 
 async def _send_opener(
     ws: WebSocket,
+    tts: aai.AsyncTTSSession,
+    aai_ws,
     speaking_lock: asyncio.Lock,
+    stream_sid: str,
     state: CallState,
     conversation: list[dict],
 ):
-    """Wait for the Twilio 'start' event, then speak the opener."""
-    # Give Twilio a moment to send the start event and set stream_sid
-    await asyncio.sleep(1.5)
-    if not getattr(state, "stream_sid", None):
-        return
+    """Speak the opener as soon as Twilio's media stream starts."""
     opener = (
         f"Hi {state.name}, this is an AI assistant calling from Acme Co. "
         "Do you have 30 seconds?"
     )
     print(f"[agent]    {opener}")
     conversation.append({"role": "assistant", "content": opener})
+    await send_agent_context(aai_ws, opener)
     async with speaking_lock:
-        await speak(ws, state.stream_sid, opener)
+        await speak(ws, tts, stream_sid, opener)
+
+
+async def send_agent_context(aai_ws, text: str):
+    """Push the agent's last line mid-stream so the prospect's answer is
+    transcribed in context (e.g. primed for an email address)."""
+    await aai_ws.send(json.dumps({
+        "type": "UpdateConfiguration",
+        "agent_context": text,
+    }))
 
 
 # ── LLM + tool loop ──────────────────────────────────────────────────────────
@@ -412,33 +447,18 @@ async def run_agent_turn(
 
 # ── TTS ──────────────────────────────────────────────────────────────────────
 
-async def speak(ws: WebSocket, stream_sid: str, text: str):
-    async with httpx.AsyncClient(timeout=15.0) as http:
-        resp = await http.post(
-            f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}/stream",
-            headers={
-                "xi-api-key": ELEVENLABS_API_KEY,
-                "Content-Type": "application/json",
-            },
-            json={
-                "text": text,
-                "model_id": "eleven_turbo_v2",
-                "output_format": "ulaw_8000",
-            },
+async def speak(ws: WebSocket, tts: aai.AsyncTTSSession, stream_sid: str, text: str):
+    """Speak one reply on the call's AssemblyAI-TTS-1 session and stream it into the call."""
+    async for chunk in tts.speak(text):  # raw 8 kHz mu-law chunks
+        await ws.send_text(
+            json.dumps(
+                {
+                    "event": "media",
+                    "streamSid": stream_sid,
+                    "media": {"payload": base64.b64encode(chunk).decode()},
+                }
+            )
         )
-        if resp.status_code != 200:
-            print(f"[tts] error {resp.status_code}")
-            return
-
-    await ws.send_text(
-        json.dumps(
-            {
-                "event": "media",
-                "streamSid": stream_sid,
-                "media": {"payload": base64.b64encode(resp.content).decode()},
-            }
-        )
-    )
 
 
 # ── Post-call webhooks ───────────────────────────────────────────────────────

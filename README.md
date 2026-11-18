@@ -1,13 +1,13 @@
 # How to create an AI cold-calling agent
 
-A runnable outbound AI cold-calling agent. Pulls leads from a CSV, scrubs them through a compliance gate, places Twilio calls, runs each conversation through AssemblyAI Universal-3 Pro Streaming + GPT-4o + ElevenLabs, books meetings via function calls, and honors do-not-call requests immediately.
+A runnable outbound AI cold-calling agent. Pulls leads from a CSV, scrubs them through a compliance gate, places Twilio calls, runs each conversation through AssemblyAI-STT-3.7-Realtime-Agent + GPT-4o + AssemblyAI-TTS-1, books meetings via function calls, and honors do-not-call requests immediately.
 
 **Stack**
 
 - **Telephony (outbound):** Twilio Voice + Media Streams
-- **Streaming speech-to-text:** AssemblyAI Universal-3 Pro Streaming (`speech_model=u3-rt-pro`, `encoding=pcm_mulaw`, `sample_rate=8000`)
+- **Streaming speech-to-text:** AssemblyAI-STT-3.7-Realtime-Agent (`speech_model=assemblyai-stt-3-7-realtime-agent`, `encoding=pcm_mulaw`, `sample_rate=8000`)
 - **LLM + function calling:** OpenAI GPT-4o
-- **Text-to-speech:** ElevenLabs (`ulaw_8000` — no resampling)
+- **Text-to-speech:** AssemblyAI-TTS-1 via the Python SDK's `AsyncTTSSession` (voice `aai-kyla`, `encoding=pcm_mulaw`, `sample_rate=8000`, so audio goes back to Twilio with no conversion)
 - **Compliance:** local suppression list, DNC stubs, TCPA calling-window enforcement
 - **Server:** FastAPI + WebSockets
 
@@ -30,8 +30,8 @@ A runnable outbound AI cold-calling agent. Pulls leads from a CSV, scrubs them t
   server.py  /media-stream
    ┌────┴────┐
    ▼         ▲
- Universal-3   ElevenLabs TTS
- Pro Streaming (ulaw_8000)
+ AssemblyAI-STT-3.7   AssemblyAI-TTS-1
+ Realtime-Agent       (pcm_mulaw 8 kHz)
    │             ▲
    │ transcript  │ audio
    ▼             │
@@ -47,9 +47,8 @@ A runnable outbound AI cold-calling agent. Pulls leads from a CSV, scrubs them t
 ## Prerequisites
 
 - Python 3.11+
-- [AssemblyAI API key](https://www.assemblyai.com/dashboard/signup)
+- [AssemblyAI API key](https://www.assemblyai.com/dashboard/signup) (one key covers streaming speech-to-text and text-to-speech)
 - [OpenAI API key](https://platform.openai.com/api-keys)
-- [ElevenLabs API key](https://elevenlabs.io/app/settings/api-keys)
 - Twilio account + voice-capable phone number
 - [ngrok](https://ngrok.com/download)
 
@@ -123,7 +122,7 @@ Every skip is written to `dispositions.csv` with the reason. Nothing dials if an
 
 ### 3. Media stream bridges Twilio ↔ AssemblyAI
 
-When the prospect answers, Twilio opens a Media Streams WebSocket to `/media-stream`. The server opens a second WebSocket to AssemblyAI Universal-3 Pro Streaming and runs two coroutines: one relays mulaw frames to AssemblyAI, the other consumes `Turn` events and drives the LLM.
+When the prospect answers, Twilio opens a Media Streams WebSocket to `/media-stream`. The server opens a WebSocket to AssemblyAI-STT-3.7-Realtime-Agent and one AssemblyAI-TTS-1 session for the whole call, then runs two coroutines: one relays mulaw frames to AssemblyAI, the other consumes `Turn` events, drives the LLM, and speaks each reply through the TTS session. After every agent line the server sends `agent_context` in an `UpdateConfiguration` message, so the prospect's answer is transcribed in context. A background task sends a TTS `keep_alive()` every 60 seconds, because the TTS session closes after two idle minutes.
 
 Because outbound calls need the agent to speak first, the server fires an opener the moment the Twilio `start` event arrives — with explicit AI disclosure in the first sentence.
 
@@ -166,9 +165,11 @@ The `compliance.py` included here is a starter, not a shippable solution. Before
 
 ## Latency budget
 
-Same as any phone-based voice agent — target ~800ms end-to-end per turn. The critical one for cold calling is **alphanumeric accuracy** on emails and confirmation codes. Universal-3 Pro Streaming delivers 21% fewer alphanumeric errors than the previous streaming generation, which matters when `book_meeting` needs a clean email address the first time.
+Same as any phone-based voice agent — target ~800ms end-to-end per turn. The critical one for cold calling is **alphanumeric accuracy** on emails and confirmation codes. Compared with Universal-3.6 Pro Realtime, AssemblyAI-STT-3.7-Realtime-Agent makes 80% fewer number errors on Voice Code Bench, which matters when `book_meeting` needs a clean email address the first time. The server leaves turn detection on its adaptive defaults, which hold the turn open while a prospect reads out an email or phone number; setting `min_turn_silence` or `max_turn_silence` replaces that with fixed timers.
 
-You can push accuracy further mid-call with keyterms prompting. When the agent enters the "get the email" stage, send:
+Keyterms are set at connection time as one `keyterms_prompt` query parameter holding a JSON-encoded list (see `AAI_PARAMS` in `server.py`).
+
+You can also replace the keyterms mid-call. When the agent enters the "get the email" stage, send a new list (it replaces the old one; `[]` clears it):
 
 ```python
 await aai_ws.send(json.dumps({
@@ -194,8 +195,9 @@ Read the transcripts in the server logs. Any LLM failure you'd never catch in a 
 
 ## Related
 
-- Companion blog: [How to create an AI cold-calling agent](https://www.assemblyai.com/blog/how-to-create-an-ai-cold-calling-agent)
-- Inbound tutorial: [How to create a phone-based voice agent](../12-phone-voice-agent-assemblyai/)
-- [Universal-3 Pro Streaming docs](https://www.assemblyai.com/docs/streaming-stt/universal-3-pro/overview)
+- Companion blog: [How to create an AI cold-calling agent](https://www.assemblyai.com/blog/how-to-create-ai-cold-calling-agent)
+- Inbound tutorial: [How to create a phone-based voice agent](https://www.assemblyai.com/blog/how-to-create-phone-based-voice-agent)
+- [Select the streaming speech model](https://www.assemblyai.com/docs/streaming/select-the-speech-model)
+- [Text-to-speech voices](https://www.assemblyai.com/docs/tts/voices)
 - [Voice agents solutions](https://www.assemblyai.com/solutions/voice-agents)
 - [Streaming Speech-to-Text product](https://www.assemblyai.com/products/streaming-speech-to-text)
