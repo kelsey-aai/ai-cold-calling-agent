@@ -1,13 +1,13 @@
 # How to create an AI cold-calling agent
 
-A runnable outbound AI cold-calling agent. Pulls leads from a CSV, scrubs them through a compliance gate, places Twilio calls, runs each conversation through AssemblyAI-STT-3.7-Realtime-Agent + GPT-4o + AssemblyAI-TTS-1, books meetings via function calls, and honors do-not-call requests immediately.
+A runnable outbound AI cold-calling agent. Pulls leads from a CSV, scrubs them through a compliance gate, places Twilio calls, runs each conversation through AssemblyAI-STT-3.7-Realtime-Agent + GPT-4o + AssemblyAI-TTS-1.1, books meetings via function calls, and honors do-not-call requests immediately.
 
 **Stack**
 
 - **Telephony (outbound):** Twilio Voice + Media Streams
 - **Streaming speech-to-text:** AssemblyAI-STT-3.7-Realtime-Agent (`speech_model=assemblyai-stt-3-7-realtime-agent`, `encoding=pcm_mulaw`, `sample_rate=8000`)
 - **LLM + function calling:** OpenAI GPT-4o
-- **Text-to-speech:** AssemblyAI-TTS-1 via the Python SDK's `AsyncTTSSession` (voice `aai-kyla`, `encoding=pcm_mulaw`, `sample_rate=8000`, so audio goes back to Twilio with no conversion)
+- **Text-to-speech:** AssemblyAI-TTS-1.1 (`assemblyai-tts-1-1`) via the Python SDK's `AsyncTTSSession` (voice `aai-kyla`, `encoding=pcm_mulaw`, `sample_rate=8000`, so audio goes back to Twilio with no conversion)
 - **Compliance:** local suppression list, DNC stubs, TCPA calling-window enforcement
 - **Server:** FastAPI + WebSockets
 
@@ -30,7 +30,7 @@ A runnable outbound AI cold-calling agent. Pulls leads from a CSV, scrubs them t
   server.py  /media-stream
    ┌────┴────┐
    ▼         ▲
- AssemblyAI-STT-3.7   AssemblyAI-TTS-1
+ AssemblyAI-STT-3.7   AssemblyAI-TTS-1.1
  Realtime-Agent       (pcm_mulaw 8 kHz)
    │             ▲
    │ transcript  │ audio
@@ -122,7 +122,7 @@ Every skip is written to `dispositions.csv` with the reason. Nothing dials if an
 
 ### 3. Media stream bridges Twilio ↔ AssemblyAI
 
-When the prospect answers, Twilio opens a Media Streams WebSocket to `/media-stream`. The server opens a WebSocket to AssemblyAI-STT-3.7-Realtime-Agent and one AssemblyAI-TTS-1 session for the whole call, then runs two coroutines: one relays mulaw frames to AssemblyAI, the other consumes `Turn` events, drives the LLM, and speaks each reply through the TTS session. After every agent line the server sends `agent_context` in an `UpdateConfiguration` message, so the prospect's answer is transcribed in context. A background task sends a TTS `keep_alive()` every 60 seconds, because the TTS session closes after two idle minutes.
+When the prospect answers, Twilio opens a Media Streams WebSocket to `/media-stream`. The server opens a WebSocket to AssemblyAI-STT-3.7-Realtime-Agent and one AssemblyAI-TTS-1.1 session for the whole call, then runs two coroutines: one relays mulaw frames to AssemblyAI, the other consumes `Turn` events, drives the LLM, and speaks each reply through the TTS session. After every agent line the server sends `agent_context` in an `UpdateConfiguration` message, so the prospect's answer is transcribed in context. A background task sends a TTS `keep_alive()` every 60 seconds, because the TTS session closes after two idle minutes.
 
 Because outbound calls need the agent to speak first, the server fires an opener the moment the Twilio `start` event arrives — with explicit AI disclosure in the first sentence.
 

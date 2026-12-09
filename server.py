@@ -9,7 +9,7 @@ AI cold-calling agent — media stream handler + outbound webhooks.
                this server (/media-stream)
                 ┌─────┴─────┐
                 ▼           ▲
-     AssemblyAI-STT-3.7   AssemblyAI-TTS-1
+     AssemblyAI-STT-3.7   AssemblyAI-TTS-1.1
      Realtime-Agent       (pcm_mulaw, 8 kHz)
                 │           ▲
                 │ transcript│ audio
@@ -51,12 +51,12 @@ from compliance import add_to_suppression
 
 load_dotenv()
 
-app = FastAPI(title="AI cold-calling agent — AssemblyAI-STT-3.7-Realtime-Agent + AssemblyAI-TTS-1")
+app = FastAPI(title="AI cold-calling agent — AssemblyAI-STT-3.7-Realtime-Agent + AssemblyAI-TTS-1.1")
 
 ASSEMBLYAI_API_KEY = os.environ["ASSEMBLYAI_API_KEY"]
 openai = AsyncOpenAI(api_key=os.environ["OPENAI_API_KEY"])
 
-# Twilio plays 8 kHz mu-law, so ask AssemblyAI-TTS-1 for exactly that:
+# Twilio plays 8 kHz mu-law, so ask AssemblyAI-TTS-1.1 for exactly that:
 # every chunk goes straight back into the call with no conversion.
 TTS_CONFIG = aai.TTSConfig(
     voice_id="aai-kyla",  # the default English voice; see assemblyai.com/docs/tts/voices
@@ -448,7 +448,7 @@ async def run_agent_turn(
 # ── TTS ──────────────────────────────────────────────────────────────────────
 
 async def speak(ws: WebSocket, tts: aai.AsyncTTSSession, stream_sid: str, text: str):
-    """Speak one reply on the call's AssemblyAI-TTS-1 session and stream it into the call."""
+    """Speak one reply on the call's AssemblyAI-TTS-1.1 session and stream it into the call."""
     async for chunk in tts.speak(text):  # raw 8 kHz mu-law chunks
         await ws.send_text(
             json.dumps(
